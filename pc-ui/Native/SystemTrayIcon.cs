@@ -23,6 +23,11 @@ public sealed class SystemTrayIcon : IDisposable
     private const uint NIF_MESSAGE = 0x00000001;
     private const uint NIF_ICON = 0x00000002;
     private const uint NIF_TIP = 0x00000004;
+    private const uint NIF_GUID = 0x00000020;
+
+    // Deterministic GUID guarantees Windows 11 keeps strictly ONE tray icon slot for WifiCam Studio
+    // across restarts, crashes, and Explorer reloads.
+    private static readonly Guid TrayIconGuid = new("E4F9A1B7-2D6C-184F-9E3A-1D4C5B6E7F81");
 
     private const uint IMAGE_ICON = 1;
     private const uint LR_LOADFROMFILE = 0x00000010;
@@ -86,18 +91,25 @@ public sealed class SystemTrayIcon : IDisposable
     {
         if (_disposed || !_added) return;
         var nid = CreateNotifyData(tooltip);
-        nid.uFlags = NIF_TIP;
+        nid.uFlags = NIF_TIP | NIF_GUID;
         Shell_NotifyIconW(NIM_MODIFY, ref nid);
     }
 
     private void AddIcon(string tooltip)
     {
         var del = CreateNotifyData("");
+        del.uFlags = NIF_GUID;
         Shell_NotifyIconW(NIM_DELETE, ref del);
 
         var nid = CreateNotifyData(tooltip);
-        nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+        nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_GUID;
         _added = Shell_NotifyIconW(NIM_ADD, ref nid);
+        if (!_added)
+        {
+            // Fallback without NIF_GUID if Windows refuses GUID registration from a moved exe path.
+            nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+            _added = Shell_NotifyIconW(NIM_ADD, ref nid);
+        }
     }
 
     private NOTIFYICONDATAW CreateNotifyData(string tooltip)
@@ -110,6 +122,7 @@ public sealed class SystemTrayIcon : IDisposable
             uCallbackMessage = WM_TRAYICON,
             hIcon = _hIcon,
             szTip = tooltip.Length > 127 ? tooltip[..127] : tooltip,
+            guidItem = TrayIconGuid,
         };
     }
 
@@ -195,13 +208,13 @@ public sealed class SystemTrayIcon : IDisposable
 
         if (_added)
         {
-            var nid = new NOTIFYICONDATAW
+            var nid = CreateNotifyData("");
+            nid.uFlags = NIF_GUID;
+            if (!Shell_NotifyIconW(NIM_DELETE, ref nid))
             {
-                cbSize = (uint)Marshal.SizeOf<NOTIFYICONDATAW>(),
-                hWnd = _hwnd,
-                uID = 1,
-            };
-            Shell_NotifyIconW(NIM_DELETE, ref nid);
+                nid.uFlags = 0;
+                Shell_NotifyIconW(NIM_DELETE, ref nid);
+            }
             _added = false;
         }
 

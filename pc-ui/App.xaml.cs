@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Threading;
 using Microsoft.UI.Xaml;
@@ -6,7 +7,7 @@ namespace WifiCam.Desktop;
 
 public partial class App : Application
 {
-    private const string SingleInstanceMutexName = "Local\\WifiCamStudio_SingleInstance_Mutex";
+    private const string SingleInstanceMutexName = "Global\\WifiCamStudio_SingleInstance_Mutex";
     internal const string ShowExistingWindowMessageName = "WifiCamStudio_ShowExistingWindow";
     private static readonly nint HwndBroadcast = (nint)0xFFFF;
 
@@ -20,16 +21,31 @@ public partial class App : Application
 
     protected override void OnLaunched(LaunchActivatedEventArgs args)
     {
-        _instanceMutex = new Mutex(initiallyOwned: true, SingleInstanceMutexName, out bool createdNew);
-        if (!createdNew)
+        bool createdNew;
+        try
         {
-            // Another instance is already running (likely minimized in System Tray) — wake it and exit immediately.
+            _instanceMutex = new Mutex(initiallyOwned: true, SingleInstanceMutexName, out createdNew);
+        }
+        catch (UnauthorizedAccessException)
+        {
+            createdNew = false;
+        }
+
+        // Belt-and-suspenders: also check if any other WifiCam.Desktop process is already running
+        // (catches old instances launched before the Mutex was introduced).
+        var currentPid = Environment.ProcessId;
+        var others = Process.GetProcessesByName("WifiCam.Desktop")
+            .Where(p => p.Id != currentPid)
+            .ToArray();
+
+        if (!createdNew || others.Length > 0)
+        {
             uint showMsg = RegisterWindowMessageW(ShowExistingWindowMessageName);
             if (showMsg != 0)
             {
                 PostMessageW(HwndBroadcast, showMsg, 0, nint.Zero);
             }
-            _instanceMutex.Dispose();
+            _instanceMutex?.Dispose();
             _instanceMutex = null;
             Environment.Exit(0);
             return;

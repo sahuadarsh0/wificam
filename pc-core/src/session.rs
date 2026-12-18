@@ -1110,6 +1110,14 @@ async fn run_engine_loop(
                                         let _ = video_tx.try_send(VideoWorkMsg::Disconnect);
                                     }
                                 }
+                                Some("camera_off") => {
+                                    // Android switched to Audio-Only Mode: hide Virtual Camera & clear preview
+                                    // while keeping active_tier and 48 kHz studio microphone streaming live!
+                                    #[cfg(windows)]
+                                    {
+                                        let _ = video_tx.try_send(VideoWorkMsg::Disconnect);
+                                    }
+                                }
                                 _ => {}
                             }
                         }

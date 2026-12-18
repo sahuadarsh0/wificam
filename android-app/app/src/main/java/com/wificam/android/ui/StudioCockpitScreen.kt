@@ -65,6 +65,7 @@ data class StudioUiState(
     val quality: VideoQualityPreset = VideoQualityPreset.HIGH,
     val fps: Int = 30,
     val codec: AndroidVideoCodec = AndroidVideoCodec.H264,
+    val cameraEnabled: Boolean = false,
     val isVideoPaused: Boolean = false,
     val isMicMuted: Boolean = false,
     val rmsDbfsX10: Int = -960,
@@ -156,7 +157,7 @@ fun StudioCockpitScreen(
     onPreviewSurfaceReady: (Surface) -> Unit,
     onPreviewSurfaceDestroyed: () -> Unit,
     onToggleStream: () -> Unit,
-    onToggleVideoPause: () -> Unit,
+    onToggleCameraEnabled: () -> Unit,
     onToggleMicMute: () -> Unit,
     onSelectLens: (String) -> Unit,
     onSelectResolution: (VideoResolutionPreset) -> Unit,
@@ -246,153 +247,188 @@ fun StudioCockpitScreen(
                     }
                 }
 
-                // Single clean Quality & Codec Pill -> opens full Video Settings Sheet
-                Row(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(StudioTokens.RadiusMd))
-                        .background(StudioTokens.SurfaceCard)
-                        .border(1.dp, StudioTokens.BorderSubtle, RoundedCornerShape(StudioTokens.RadiusMd))
-                        .clickable(onClick = onOpenSettings)
-                        .padding(horizontal = 12.dp, vertical = 7.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Tune,
-                        contentDescription = null,
-                        tint = StudioTokens.AccentPrimary,
-                        modifier = Modifier.size(16.dp),
-                    )
-                    Text(
-                        text = "${state.resolution.label} · ${state.fps}fps · ${state.quality.label} · ${state.codec.label}",
-                        style = StudioTelemetryStyle.copy(fontSize = 12.sp),
-                        color = StudioTokens.InkPrimary,
-                    )
+                // Show Video Quality / Resolution Pill ONLY when Camera Mode is enabled!
+                if (state.cameraEnabled && !state.isQrScannerOpen) {
+                    Row(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(StudioTokens.RadiusMd))
+                            .background(StudioTokens.SurfaceCard)
+                            .border(1.dp, StudioTokens.BorderSubtle, RoundedCornerShape(StudioTokens.RadiusMd))
+                            .clickable(onClick = onOpenSettings)
+                            .padding(horizontal = 12.dp, vertical = 7.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Tune,
+                            contentDescription = null,
+                            tint = StudioTokens.AccentPrimary,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Text(
+                            text = "${state.resolution.label} · ${state.fps}fps · ${state.quality.label} · ${state.codec.label}",
+                            style = StudioTelemetryStyle.copy(fontSize = 12.sp),
+                            color = StudioTokens.InkPrimary,
+                        )
+                    }
                 }
             }
 
             val isConnectedLive = state.isStreaming && state.tier != ActiveTransportTier.DISCONNECTED
-            val cameraShouldDisplay = (isConnectedLive && !state.isVideoPaused) || state.isQrScannerOpen
+            val showCameraUi = state.cameraEnabled || state.isQrScannerOpen
+            val cameraShouldDisplay = (isConnectedLive && state.cameraEnabled && !state.isVideoPaused) || state.isQrScannerOpen
 
-            // 2. Framed Center Camera Preview Stage (OFF when not connected/live or paused!)
-            Box(
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp)
-                    .clip(RoundedCornerShape(18.dp))
-                    .background(StudioTokens.OledBlack)
-                    .border(1.dp, StudioTokens.BorderSubtle, RoundedCornerShape(18.dp)),
-                contentAlignment = Alignment.Center,
-            ) {
-                if (!state.hasPermissions) {
+            if (!state.hasPermissions) {
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
                     PermissionGate(onRequestPermissions = onRequestPermissions)
-                } else if (!cameraShouldDisplay) {
-                    CameraOffStandbyStage(
+                }
+            } else if (!showCameraUi) {
+                // Audio-Only Mode: clean centered Studio Microphone Focus Stage (zero camera box/controls!)
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                        .padding(horizontal = 24.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    AudioOnlyMicStage(
+                        isConnectedLive = isConnectedLive,
                         isPaired = state.isPaired,
-                        isVideoPaused = isConnectedLive && state.isVideoPaused,
+                        isMicMuted = state.isMicMuted,
+                        rmsDbfsX10 = if (state.isMicMuted) -960 else state.rmsDbfsX10,
                         pairedHostName = state.pairedHostName,
                         pairedHostIp = state.pairedHostIp,
                         connectionMessage = state.connectionMessage,
-                    )
-                } else {
-                    AndroidView(
-                        modifier = Modifier.fillMaxSize(),
-                        factory = { ctx ->
-                            TextureView(ctx).apply {
-                                surfaceTextureListener = object : TextureView.SurfaceTextureListener {
-                                    override fun onSurfaceTextureAvailable(st: SurfaceTexture, w: Int, h: Int) {
-                                        st.setDefaultBufferSize(previewBufferW, previewBufferH)
-                                        applyPreviewTransform(
-                                            this@apply,
-                                            w,
-                                            h,
-                                            previewBufferW,
-                                            previewBufferH,
-                                            if (state.isQrScannerOpen) 0 else state.previewRotationDeg,
-                                            if (state.isQrScannerOpen) false else state.previewFlipH,
-                                            if (state.isQrScannerOpen) false else state.previewFlipV,
-                                            if (state.isQrScannerOpen) PreviewCropMode.FILL else state.previewCropMode,
-                                        )
-                                        onPreviewSurfaceReady(Surface(st))
-                                    }
-
-                                    override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) {
-                                        st.setDefaultBufferSize(previewBufferW, previewBufferH)
-                                        applyPreviewTransform(
-                                            this@apply,
-                                            w,
-                                            h,
-                                            previewBufferW,
-                                            previewBufferH,
-                                            if (state.isQrScannerOpen) 0 else state.previewRotationDeg,
-                                            if (state.isQrScannerOpen) false else state.previewFlipH,
-                                            if (state.isQrScannerOpen) false else state.previewFlipV,
-                                            if (state.isQrScannerOpen) PreviewCropMode.FILL else state.previewCropMode,
-                                        )
-                                    }
-
-                                    override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
-                                        onPreviewSurfaceDestroyed()
-                                        return true
-                                    }
-
-                                    override fun onSurfaceTextureUpdated(st: SurfaceTexture) {}
-                                }
-                            }
-                        },
-                        update = { tv ->
-                            if (tv.isAvailable && tv.width > 0 && tv.height > 0) {
-                                tv.surfaceTexture?.setDefaultBufferSize(previewBufferW, previewBufferH)
-                                applyPreviewTransform(
-                                    tv,
-                                    tv.width,
-                                    tv.height,
-                                    previewBufferW,
-                                    previewBufferH,
-                                    if (state.isQrScannerOpen) 0 else state.previewRotationDeg,
-                                    if (state.isQrScannerOpen) false else state.previewFlipH,
-                                    if (state.isQrScannerOpen) false else state.previewFlipV,
-                                    if (state.isQrScannerOpen) PreviewCropMode.FILL else state.previewCropMode,
-                                )
-                            }
-                        },
+                        onToggleMicMute = onToggleMicMute,
                     )
                 }
-            }
+            } else {
+                // 2. Framed Center Camera Preview Stage (only mounted when Camera Mode or QR Scanner is active!)
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp)
+                        .clip(RoundedCornerShape(18.dp))
+                        .background(StudioTokens.OledBlack)
+                        .border(1.dp, StudioTokens.BorderSubtle, RoundedCornerShape(18.dp)),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    if (!cameraShouldDisplay) {
+                        CameraOffStandbyStage(
+                            isPaired = state.isPaired,
+                            isVideoPaused = false,
+                            pairedHostName = state.pairedHostName,
+                            pairedHostIp = state.pairedHostIp,
+                            connectionMessage = state.connectionMessage,
+                        )
+                    } else {
+                        AndroidView(
+                            modifier = Modifier.fillMaxSize(),
+                            factory = { ctx ->
+                                TextureView(ctx).apply {
+                                    surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+                                        override fun onSurfaceTextureAvailable(st: SurfaceTexture, w: Int, h: Int) {
+                                            st.setDefaultBufferSize(previewBufferW, previewBufferH)
+                                            applyPreviewTransform(
+                                                this@apply,
+                                                w,
+                                                h,
+                                                previewBufferW,
+                                                previewBufferH,
+                                                if (state.isQrScannerOpen) 0 else state.previewRotationDeg,
+                                                if (state.isQrScannerOpen) false else state.previewFlipH,
+                                                if (state.isQrScannerOpen) false else state.previewFlipV,
+                                                if (state.isQrScannerOpen) PreviewCropMode.FILL else state.previewCropMode,
+                                            )
+                                            onPreviewSurfaceReady(Surface(st))
+                                        }
 
-            // 2b. Compact Rotate / Flip H / Flip V / Crop Preview Toolbar
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 10.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                TransformChip(
-                    label = "Rot ${state.previewRotationDeg}°",
-                    active = state.previewRotationDeg != 0,
-                    onClick = onRotatePreview,
-                    modifier = Modifier.weight(1f),
-                )
-                TransformChip(
-                    label = "Mirror H",
-                    active = state.previewFlipH,
-                    onClick = onToggleFlipH,
-                    modifier = Modifier.weight(1f),
-                )
-                TransformChip(
-                    label = "Flip V",
-                    active = state.previewFlipV,
-                    onClick = onToggleFlipV,
-                    modifier = Modifier.weight(1f),
-                )
-                TransformChip(
-                    label = state.previewCropMode.label,
-                    active = state.previewCropMode != PreviewCropMode.FIT,
-                    onClick = onCycleCropMode,
-                    modifier = Modifier.weight(1f),
-                )
+                                        override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) {
+                                            st.setDefaultBufferSize(previewBufferW, previewBufferH)
+                                            applyPreviewTransform(
+                                                this@apply,
+                                                w,
+                                                h,
+                                                previewBufferW,
+                                                previewBufferH,
+                                                if (state.isQrScannerOpen) 0 else state.previewRotationDeg,
+                                                if (state.isQrScannerOpen) false else state.previewFlipH,
+                                                if (state.isQrScannerOpen) false else state.previewFlipV,
+                                                if (state.isQrScannerOpen) PreviewCropMode.FILL else state.previewCropMode,
+                                            )
+                                        }
+
+                                        override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
+                                            onPreviewSurfaceDestroyed()
+                                            return true
+                                        }
+
+                                        override fun onSurfaceTextureUpdated(st: SurfaceTexture) {}
+                                    }
+                                }
+                            },
+                            update = { tv ->
+                                if (tv.isAvailable && tv.width > 0 && tv.height > 0) {
+                                    tv.surfaceTexture?.setDefaultBufferSize(previewBufferW, previewBufferH)
+                                    applyPreviewTransform(
+                                        tv,
+                                        tv.width,
+                                        tv.height,
+                                        previewBufferW,
+                                        previewBufferH,
+                                        if (state.isQrScannerOpen) 0 else state.previewRotationDeg,
+                                        if (state.isQrScannerOpen) false else state.previewFlipH,
+                                        if (state.isQrScannerOpen) false else state.previewFlipV,
+                                        if (state.isQrScannerOpen) PreviewCropMode.FILL else state.previewCropMode,
+                                    )
+                                }
+                            },
+                        )
+                    }
+                }
+
+                // 2b. Compact Rotate / Flip H / Flip V / Crop Preview Toolbar (only when Camera Mode is ON!)
+                if (state.cameraEnabled && !state.isQrScannerOpen) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 10.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        TransformChip(
+                            label = "Rot ${state.previewRotationDeg}°",
+                            active = state.previewRotationDeg != 0,
+                            onClick = onRotatePreview,
+                            modifier = Modifier.weight(1f),
+                        )
+                        TransformChip(
+                            label = "Mirror H",
+                            active = state.previewFlipH,
+                            onClick = onToggleFlipH,
+                            modifier = Modifier.weight(1f),
+                        )
+                        TransformChip(
+                            label = "Flip V",
+                            active = state.previewFlipV,
+                            onClick = onToggleFlipV,
+                            modifier = Modifier.weight(1f),
+                        )
+                        TransformChip(
+                            label = state.previewCropMode.label,
+                            active = state.previewCropMode != PreviewCropMode.FIT,
+                            onClick = onCycleCropMode,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                }
             }
 
             // 3. Bottom Studio Control Deck
@@ -405,35 +441,37 @@ fun StudioCockpitScreen(
                     .padding(16.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                BroadcastVuMeter16(
-                    rmsDbfsX10 = if (state.isMicMuted) -960 else state.rmsDbfsX10,
-                    isMuted = state.isMicMuted,
-                )
+                if (state.cameraEnabled) {
+                    BroadcastVuMeter16(
+                        rmsDbfsX10 = if (state.isMicMuted) -960 else state.rmsDbfsX10,
+                        isMuted = state.isMicMuted,
+                    )
 
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterHorizontally),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    state.lenses.forEach { lens ->
-                        val selected = lens.cameraId == state.activeLensId
-                        Box(
-                            modifier = Modifier
-                                .clip(CircleShape)
-                                .background(if (selected) StudioTokens.AccentPrimary else StudioTokens.SurfaceCard)
-                                .border(
-                                    1.dp,
-                                    if (selected) StudioTokens.AccentPrimary else StudioTokens.BorderSubtle,
-                                    CircleShape,
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterHorizontally),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        state.lenses.forEach { lens ->
+                            val selected = lens.cameraId == state.activeLensId
+                            Box(
+                                modifier = Modifier
+                                    .clip(CircleShape)
+                                    .background(if (selected) StudioTokens.AccentPrimary else StudioTokens.SurfaceCard)
+                                    .border(
+                                        1.dp,
+                                        if (selected) StudioTokens.AccentPrimary else StudioTokens.BorderSubtle,
+                                        CircleShape,
+                                    )
+                                    .clickable { onSelectLens(lens.cameraId) }
+                                    .padding(horizontal = 16.dp, vertical = 8.dp),
+                            ) {
+                                Text(
+                                    text = lens.label,
+                                    style = StudioTelemetryStyle.copy(fontSize = 12.sp),
+                                    color = if (selected) StudioTokens.InkOnAccent else StudioTokens.InkPrimary,
                                 )
-                                .clickable { onSelectLens(lens.cameraId) }
-                                .padding(horizontal = 16.dp, vertical = 8.dp),
-                        ) {
-                            Text(
-                                text = lens.label,
-                                style = StudioTelemetryStyle.copy(fontSize = 12.sp),
-                                color = if (selected) StudioTokens.InkOnAccent else StudioTokens.InkPrimary,
-                            )
+                            }
                         }
                     }
                 }
@@ -444,12 +482,12 @@ fun StudioCockpitScreen(
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
                     DockToggleIcon(
-                        active = !state.isVideoPaused,
+                        active = state.cameraEnabled,
                         activeIcon = Icons.Rounded.Videocam,
                         inactiveIcon = Icons.Rounded.VideocamOff,
-                        inactiveTint = StudioTokens.StatusWarn,
-                        contentDescription = "Pause video",
-                        onClick = onToggleVideoPause,
+                        inactiveTint = StudioTokens.InkSecondary,
+                        contentDescription = if (state.cameraEnabled) "Turn camera off (Audio-only mode)" else "Turn camera on",
+                        onClick = onToggleCameraEnabled,
                     )
 
                     val ctaLabel = when {
@@ -508,6 +546,7 @@ fun StudioCockpitScreen(
         if (state.isSettingsOpen) {
             SettingsSheet(
                 state = state,
+                onToggleCameraEnabled = onToggleCameraEnabled,
                 onSelectResolution = onSelectResolution,
                 onSelectFps = onSelectFps,
                 onSelectQuality = onSelectQuality,
@@ -539,6 +578,98 @@ fun StudioCockpitScreen(
                 tierBadge = state.tier.badge,
                 isMuted = state.isMicMuted,
                 onWake = onToggleOledCurtain,
+            )
+        }
+    }
+}
+
+@Composable
+private fun AudioOnlyMicStage(
+    isConnectedLive: Boolean,
+    isPaired: Boolean,
+    isMicMuted: Boolean,
+    rmsDbfsX10: Int,
+    pairedHostName: String,
+    pairedHostIp: String,
+    connectionMessage: String,
+    onToggleMicMute: () -> Unit,
+) {
+    val ringColor = when {
+        isMicMuted -> StudioTokens.StatusAlert
+        isConnectedLive -> StudioTokens.StatusLive
+        else -> StudioTokens.AccentPrimary.copy(alpha = 0.55f)
+    }
+
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(20.dp),
+    ) {
+        // Centered Studio Microphone Focus Orb (tap to mute / unmute)
+        Box(
+            modifier = Modifier
+                .size(152.dp)
+                .clip(CircleShape)
+                .background(ringColor.copy(alpha = if (isConnectedLive && !isMicMuted) 0.14f else 0.08f))
+                .border(2.dp, ringColor.copy(alpha = 0.75f), CircleShape)
+                .clickable(onClick = onToggleMicMute),
+            contentAlignment = Alignment.Center,
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(112.dp)
+                    .clip(CircleShape)
+                    .background(StudioTokens.SurfaceElevated)
+                    .border(1.dp, StudioTokens.BorderSubtle, CircleShape),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = if (isMicMuted) Icons.Rounded.MicOff else Icons.Rounded.Mic,
+                    contentDescription = if (isMicMuted) "Unmute microphone" else "Mute microphone",
+                    tint = if (isMicMuted) StudioTokens.StatusAlert else if (isConnectedLive) StudioTokens.StatusLive else StudioTokens.InkPrimary,
+                    modifier = Modifier.size(48.dp),
+                )
+            }
+        }
+
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Text(
+                text = when {
+                    isMicMuted -> "Microphone Muted"
+                    isConnectedLive -> "Studio Mic Live"
+                    else -> "Audio Mode"
+                },
+                style = MaterialTheme.typography.titleLarge,
+                color = StudioTokens.InkPrimary,
+            )
+            Text(
+                text = when {
+                    connectionMessage.isNotBlank() -> connectionMessage
+                    isConnectedLive -> "48 kHz studio audio streaming to $pairedHostName"
+                    isPaired -> "Saved PC: $pairedHostName ($pairedHostIp) · Tap RECONNECT"
+                    else -> "Tap CONNECT PC below to scan your PC QR code"
+                },
+                style = MaterialTheme.typography.bodyMedium,
+                color = if (connectionMessage.startsWith("Could not")) StudioTokens.StatusWarn else StudioTokens.InkSecondary,
+                textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+            )
+        }
+
+        // Centered 16-segment Broadcast VU Meter
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(StudioTokens.RadiusLg))
+                .background(StudioTokens.SurfaceCard)
+                .border(1.dp, StudioTokens.BorderSubtle, RoundedCornerShape(StudioTokens.RadiusLg))
+                .padding(horizontal = 16.dp, vertical = 14.dp),
+        ) {
+            BroadcastVuMeter16(
+                rmsDbfsX10 = rmsDbfsX10,
+                isMuted = isMicMuted,
             )
         }
     }

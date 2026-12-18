@@ -69,6 +69,7 @@ enum class VideoQualityPreset(val label: String, val multiplier: Float) {
 @Composable
 fun SettingsSheet(
     state: StudioUiState,
+    onToggleCameraEnabled: () -> Unit,
     onSelectResolution: (VideoResolutionPreset) -> Unit,
     onSelectFps: (Int) -> Unit,
     onSelectQuality: (VideoQualityPreset) -> Unit,
@@ -258,75 +259,111 @@ fun SettingsSheet(
                 }
             }
 
-            // Resolution picker (360p -> 4K)
-            SettingsSection(title = "Resolution (${state.resolution.width}x${state.resolution.height})") {
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    VideoResolutionPreset.entries.forEach { preset ->
-                        OptionPill(
-                            label = preset.label,
-                            selected = state.resolution == preset,
-                            onClick = { onSelectResolution(preset) },
-                        )
-                    }
+            // Camera Mode Toggle (Audio-Only vs Camera + Mic; persisted across launches & reconnects)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(StudioTokens.RadiusMd))
+                    .background(StudioTokens.SurfaceCard)
+                    .border(1.dp, StudioTokens.BorderSubtle, RoundedCornerShape(StudioTokens.RadiusMd))
+                    .padding(14.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "CAMERA MODE",
+                        style = StudioTelemetryStyle.copy(fontSize = 11.sp),
+                        color = if (state.cameraEnabled) StudioTokens.StatusLive else StudioTokens.InkSecondary,
+                    )
+                    Text(
+                        text = if (state.cameraEnabled) {
+                            "Camera & video controls enabled (saved)"
+                        } else {
+                            "Audio-only mode — camera stays completely off (saved)"
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = StudioTokens.InkSecondary,
+                    )
                 }
+                androidx.compose.material3.Switch(
+                    checked = state.cameraEnabled,
+                    onCheckedChange = { onToggleCameraEnabled() },
+                )
             }
 
-            // Video Quality / Bitrate picker
-            val kbps = (state.resolution.defaultBitrateKbps * state.quality.multiplier).toInt()
-            val mbpsText = if (kbps >= 1000) String.format("%.1f Mbps", kbps / 1000f) else "$kbps kbps"
-            SettingsSection(title = "Video Quality ($mbpsText)") {
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    VideoQualityPreset.entries.forEach { q ->
-                        OptionPill(
-                            label = q.label,
-                            selected = state.quality == q,
-                            onClick = { onSelectQuality(q) },
-                        )
+            // Video settings are ONLY shown when Camera Mode is enabled!
+            if (state.cameraEnabled) {
+                // Resolution picker (360p -> 4K)
+                SettingsSection(title = "Resolution (${state.resolution.width}x${state.resolution.height})") {
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        VideoResolutionPreset.entries.forEach { preset ->
+                            OptionPill(
+                                label = preset.label,
+                                selected = state.resolution == preset,
+                                onClick = { onSelectResolution(preset) },
+                            )
+                        }
                     }
                 }
-            }
 
-            // Frame rate picker
-            SettingsSection(title = "Frame Rate") {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    listOf(24, 30, 60).forEach { fps ->
-                        OptionPill(
-                            label = "$fps fps",
-                            selected = state.fps == fps,
-                            onClick = { onSelectFps(fps) },
-                        )
+                // Video Quality / Bitrate picker
+                val kbps = (state.resolution.defaultBitrateKbps * state.quality.multiplier).toInt()
+                val mbpsText = if (kbps >= 1000) String.format("%.1f Mbps", kbps / 1000f) else "$kbps kbps"
+                SettingsSection(title = "Video Quality ($mbpsText)") {
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        VideoQualityPreset.entries.forEach { q ->
+                            OptionPill(
+                                label = q.label,
+                                selected = state.quality == q,
+                                onClick = { onSelectQuality(q) },
+                            )
+                        }
                     }
                 }
-            }
 
-            // Codec picker
-            SettingsSection(title = "Video Codec") {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    AndroidVideoCodec.entries.forEach { codec ->
-                        OptionPill(
-                            label = codec.label,
-                            selected = state.codec == codec,
-                            onClick = { onSelectCodec(codec) },
-                        )
+                // Frame rate picker
+                SettingsSection(title = "Frame Rate") {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        listOf(24, 30, 60).forEach { fps ->
+                            OptionPill(
+                                label = "$fps fps",
+                                selected = state.fps == fps,
+                                onClick = { onSelectFps(fps) },
+                            )
+                        }
                     }
                 }
-            }
 
-            // Antibanding
-            SettingsSection(title = "Anti-Flicker") {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    listOf(50 to "50 Hz", 60 to "60 Hz").forEach { (hz, label) ->
-                        OptionPill(
-                            label = label,
-                            selected = state.antibandingHz == hz,
-                            onClick = { onSelectAntibanding(hz) },
-                        )
+                // Codec picker
+                SettingsSection(title = "Video Codec") {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        AndroidVideoCodec.entries.forEach { codec ->
+                            OptionPill(
+                                label = codec.label,
+                                selected = state.codec == codec,
+                                onClick = { onSelectCodec(codec) },
+                            )
+                        }
+                    }
+                }
+
+                // Antibanding
+                SettingsSection(title = "Anti-Flicker") {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        listOf(50 to "50 Hz", 60 to "60 Hz").forEach { (hz, label) ->
+                            OptionPill(
+                                label = label,
+                                selected = state.antibandingHz == hz,
+                                onClick = { onSelectAntibanding(hz) },
+                            )
+                        }
                     }
                 }
             }

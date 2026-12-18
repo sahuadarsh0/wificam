@@ -100,9 +100,17 @@ class MainActivity : ComponentActivity() {
     private fun loadRememberedHost() {
         val prefs = getSharedPreferences("wificam_pairing", Context.MODE_PRIVATE)
         val bgEnabled = prefs.getBoolean("background_streaming", true)
+        val camEnabled = prefs.getBoolean("camera_enabled", false)
+        val micMuted = prefs.getBoolean("mic_muted", false)
         val ip = prefs.getString("host_ip", null)?.takeIf { it.isNotBlank() }
         if (ip == null) {
-            uiState.update { it.copy(backgroundStreamingEnabled = bgEnabled) }
+            uiState.update {
+                it.copy(
+                    backgroundStreamingEnabled = bgEnabled,
+                    cameraEnabled = camEnabled,
+                    isMicMuted = micMuted,
+                )
+            }
             return
         }
         val name = prefs.getString("host_name", "Last PC") ?: "Last PC"
@@ -114,6 +122,30 @@ class MainActivity : ComponentActivity() {
                 pairedHostName = name,
                 pairedHostIp = ip,
                 backgroundStreamingEnabled = bgEnabled,
+                cameraEnabled = camEnabled,
+                isMicMuted = micMuted,
+            )
+        }
+    }
+
+    private fun saveMediaPrefs(cameraEnabled: Boolean, micMuted: Boolean) {
+        getSharedPreferences("wificam_pairing", Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean("camera_enabled", cameraEnabled)
+            .putBoolean("mic_muted", micMuted)
+            .apply()
+    }
+
+    private fun sendCameraOffToPc() {
+        runCatching {
+            transportManager.enqueuePacket(
+                WirePacket(
+                    streamType = StreamType.Control,
+                    flags = PacketFlags.NONE,
+                    seq = (controlSeq++).toUInt(),
+                    ptsUs = System.nanoTime() / 1_000L,
+                    payload = """{"cmd":"camera_off"}""".toByteArray(Charsets.UTF_8),
+                )
             )
         }
     }
@@ -194,6 +226,7 @@ class MainActivity : ComponentActivity() {
                         val keepInBg = st.isStreaming &&
                             st.tier != ActiveTransportTier.DISCONNECTED &&
                             st.backgroundStreamingEnabled &&
+                            st.cameraEnabled &&
                             !st.isVideoPaused &&
                             !st.isQrScannerOpen
                         if (keepInBg) {
@@ -204,14 +237,30 @@ class MainActivity : ComponentActivity() {
                         }
                     },
                     onToggleStream = ::toggleStreaming,
-                    onToggleVideoPause = {
-                        val next = !uiState.value.isVideoPaused
-                        uiState.update { it.copy(isVideoPaused = next) }
-                        videoEncoder?.setPaused(next)
-                        restartCameraPipeline()
+                    onToggleCameraEnabled = {
+                        val nextCam = !uiState.value.cameraEnabled
+                        saveMediaPrefs(cameraEnabled = nextCam, micMuted = uiState.value.isMicMuted)
+                        uiState.update { it.copy(cameraEnabled = nextCam, isVideoPaused = false) }
+                        if (uiState.value.isStreaming && transportManager.tier.value != ActiveTransportTier.DISCONNECTED) {
+                            if (nextCam) {
+                                startVideoEncoderForCurrentState()
+                                restartCameraPipeline()
+                                sendVideoTransformToPc()
+                            } else {
+                                cameraController.stopCamera()
+                                videoEncoder?.stop()
+                                videoEncoder = null
+                                sendCameraOffToPc()
+                            }
+                        } else {
+                            if (!nextCam) {
+                                cameraController.stopCamera()
+                            }
+                        }
                     },
                     onToggleMicMute = {
                         val next = !uiState.value.isMicMuted
+                        saveMediaPrefs(cameraEnabled = uiState.value.cameraEnabled, micMuted = next)
                         uiState.update { it.copy(isMicMuted = next) }
                         audioEngine?.setMuted(next)
                     },
@@ -463,6 +512,22 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun startVideoEncoderForCurrentState() {
+        val st = uiState.value
+        videoEncoder?.stop()
+        val bitrateKbps = (st.resolution.defaultBitrateKbps * st.quality.multiplier).toInt().coerceAtLeast(1_500)
+        videoEncoder = HardwareVideoEncoder(
+            config = VideoEncoderConfig(
+                width = st.resolution.width,
+                height = st.resolution.height,
+                fps = st.fps,
+                bitrateKbps = bitrateKbps,
+                codec = st.codec,
+            ),
+            onPacket = transportManager::enqueuePacket,
+        )
+    }
+
     private fun startStreamingMedia() {
         if (!hasRequiredPermissions()) {
             requestRequiredPermissions()
@@ -474,18 +539,14 @@ class MainActivity : ComponentActivity() {
         ContextCompat.startForegroundService(this, Intent(this, StreamForegroundService::class.java))
 
         val st = uiState.value
-        val bitrateKbps = (st.resolution.defaultBitrateKbps * st.quality.multiplier).toInt().coerceAtLeast(1_500)
-        val enc = HardwareVideoEncoder(
-            config = VideoEncoderConfig(
-                width = st.resolution.width,
-                height = st.resolution.height,
-                fps = st.fps,
-                bitrateKbps = bitrateKbps,
-                codec = st.codec,
-            ),
-            onPacket = transportManager::enqueuePacket,
-        )
-        videoEncoder = enc
+        // Strictly honor the user's last saved Camera Enabled & Mic Mute states!
+        if (st.cameraEnabled) {
+            startVideoEncoderForCurrentState()
+        } else {
+            videoEncoder?.stop()
+            videoEncoder = null
+            cameraController.stopCamera()
+        }
 
         val audio = OboeAudioEngine(
             onAudioPacket = transportManager::enqueuePacket,
@@ -497,8 +558,12 @@ class MainActivity : ComponentActivity() {
         audioEngine = audio
 
         uiState.update { it.copy(isStreaming = true, connectionMessage = "") }
-        restartCameraPipeline()
-        sendVideoTransformToPc()
+        if (st.cameraEnabled) {
+            restartCameraPipeline()
+            sendVideoTransformToPc()
+        } else {
+            sendCameraOffToPc()
+        }
     }
 
     private fun stopStreaming(statusNote: String = "") {
@@ -578,7 +643,7 @@ class MainActivity : ComponentActivity() {
         if (!hasRequiredPermissions()) return
         val st = uiState.value
         val isActivelyConnected = st.isStreaming && st.tier != ActiveTransportTier.DISCONNECTED
-        val cameraShouldRun = (isActivelyConnected && !st.isVideoPaused) || st.isQrScannerOpen
+        val cameraShouldRun = (isActivelyConnected && st.cameraEnabled && !st.isVideoPaused) || st.isQrScannerOpen
         if (!cameraShouldRun) {
             cameraController.stopCamera()
             return
@@ -591,7 +656,7 @@ class MainActivity : ComponentActivity() {
         } else {
             st.activeLensId
         }
-        val encSurface = if (isActivelyConnected && !st.isVideoPaused && !st.isQrScannerOpen) {
+        val encSurface = if (isActivelyConnected && st.cameraEnabled && !st.isVideoPaused && !st.isQrScannerOpen) {
             runCatching { videoEncoder?.start() }.getOrNull()
         } else {
             null
