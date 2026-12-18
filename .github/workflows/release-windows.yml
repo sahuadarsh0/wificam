@@ -112,29 +112,31 @@ jobs:
           $notesLines = @(
             "## WifiCam Studio $tag"
             ""
-            "Open-source, zero-cloud Android-to-PC webcam & studio microphone (1080p60 / 4K30 H.264/HEVC/AV1, 48 kHz Opus/PCM16 audio with RNNoise & WebRTC AEC3, Win11 Media Foundation Virtual Camera, WinUI 3 Mica Studio Console, and instant QR wireless pairing)."
+            "> Open-source, privacy-first, zero-cloud Android-to-PC webcam & studio microphone — 1080p60 / 4K30 hardware H.264/HEVC/AV1 video, 48 kHz studio audio with RNNoise & WebRTC AEC3, dynamic Windows 11 Virtual Camera, single-instance System Tray console, Android Audio-Only & background mode, and instant local QR pairing."
             ""
             "### Downloads"
-            "- **Windows 11 / 10 Installer (Recommended):** [``WifiCam-Studio-Setup-$ver-x64.exe``]($setupUrl) — Installs the WinUI 3 Studio Console, Rust core engine (``pc_core_ffi.dll``), registers Windows 11 Media Foundation + Windows 10 DirectShow Virtual Camera COM DLLs, and configures private-network firewall rules (TCP 7890 / UDP 7891)."
-            "- **Windows Portable Zip:** [``WifiCam-Studio-$tag-Windows-x64-portable.zip``]($portableUrl) — Unpacked binaries + ``register-vcam.ps1`` helper."
-            "- **Android Companion App (APK):** [``$apkName``]($apkUrl) — Prebuilt Android APK (Jetpack Compose Material 3, Camera2 + MediaCodec H.264/HEVC/AV1, C++20 Oboe AAudio JNI, zero-Play-Services ZXing QR Scanner Mode, and 0-nit OLED Curtain Mode)."
             ""
-            "### Quick Start (Fast Wireless QR Pairing)"
+            "| Platform | Package | Notes |"
+            "|---|---|---|"
+            "| **Windows 11 / 10 (Recommended)** | [``WifiCam-Studio-Setup-$ver-x64.exe``]($setupUrl) | Installs WinUI 3 Studio Console, Rust core (``pc_core_ffi.dll``), dynamic Win11 ``MFCreateVirtualCamera`` COM DLL, optional VB-Audio Virtual Mic setup, and private-network firewall rules (TCP 7890 / UDP 7891). |"
+            "| **Windows Portable** | [``WifiCam-Studio-$tag-Windows-x64-portable.zip``]($portableUrl) | Unpacked binaries + ``register-vcam.ps1`` and ``install-virtual-mic.ps1`` helpers. |"
+            "| **Android Companion App** | [``$apkName``]($apkUrl) | Jetpack Compose Material 3, Audio-Only centered mic mode + optional Camera2/MediaCodec video, background streaming, C++20 Oboe AAudio JNI, and zero-Play-Services ZXing QR scanner. |"
+            ""
+            "### Quick Start"
             "1. Install and launch **WifiCam Studio** on Windows 11/10."
-            "2. Download and install [``$apkName``]($apkUrl) on your Android phone (enable *Install unknown apps* if prompted)."
-            "3. Tap the **QR Scanner** icon in the Android app and scan the QR code displayed on the PC console, then tap **Allow & Connect**."
-            "4. *(Optional USB)* Plug in via USB for zero-latency USB AOA or 1-click **USB ADB Link**."
+            "2. Download and install [``$apkName``]($apkUrl) on your Android phone (allow *Install unknown apps* if prompted)."
+            "3. Tap **CONNECT PC** on Android and scan the QR code shown on your PC, then tap **Allow & Connect**."
+            "4. *(Optional)* Enable **Camera Mode** on Android anytime to stream video, or leave it off for centered **Audio-Only Studio Mic** mode. Both apps remember your settings and keep streaming in the background / system tray."
           )
 
           New-Item -ItemType Directory -Force -Path "dist" | Out-Null
           $notesFile = "dist\release-notes.md"
           Set-Content -Path $notesFile -Value ($notesLines -join "`n") -Encoding UTF8
 
-          # Create release if it does not exist yet; otherwise preserve existing assets (e.g. uploaded Android APK) and update notes + Windows artifacts.
+          # Create release if it does not exist yet; otherwise upload Windows artifacts WITHOUT clobbering custom per-version release notes!
           gh release view $tag 2>$null
           if ($LASTEXITCODE -ne 0) {
             gh release create $tag $setupExe $portableZip --title "WifiCam Studio $tag" --notes-file $notesFile
           } else {
             gh release upload $tag $setupExe $portableZip --clobber
-            gh release edit $tag --title "WifiCam Studio $tag" --notes-file $notesFile
           }
