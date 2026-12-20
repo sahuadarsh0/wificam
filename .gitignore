@@ -39,3 +39,5 @@ Desktop.ini
 
 # Kotlin Gradle compiler temp/error logs
 android-app/.kotlin/
+
+pc-ui/publish/

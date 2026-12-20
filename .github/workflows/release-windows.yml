@@ -67,9 +67,16 @@ jobs:
         with:
           dotnet-version: '10.0.x'
 
-      - name: Build WinUI 3 Desktop Studio App (x64 Release)
+      - name: Build Self-Contained WinUI 3 Desktop Studio App (x64 Release)
         shell: pwsh
-        run: dotnet build pc-ui/WifiCam.Desktop.csproj -c Release -p:Platform=x64
+        run: |
+          dotnet build pc-ui/WifiCam.Desktop.csproj -c Release -p:Platform=x64
+          $outDir = "pc-ui\bin\x64\Release\net10.0-windows10.0.26100.0\win-x64"
+          foreach ($req in @("WifiCam.Desktop.exe", "coreclr.dll", "hostfxr.dll", "Microsoft.WindowsAppRuntime.dll", "App.xbf", "MainWindow.xbf", "WifiCam.Desktop.pri", "pc_core_ffi.dll")) {
+            if (-not (Test-Path (Join-Path $outDir $req))) {
+              throw "Missing required self-contained runtime/WinUI file: $req"
+            }
+          }
 
       - name: Build Inno Setup Windows Installer
         shell: pwsh
@@ -85,8 +92,10 @@ jobs:
         shell: pwsh
         run: |
           $stage = "dist\WifiCam-Studio-Windows-x64"
+          Remove-Item -Recurse -Force $stage -ErrorAction SilentlyContinue
           New-Item -ItemType Directory -Force -Path "$stage\vcam" | Out-Null
           Copy-Item -Recurse -Force "pc-ui\bin\x64\Release\net10.0-windows10.0.26100.0\win-x64\*" "$stage\"
+          Remove-Item -Recurse -Force "$stage\publish" -ErrorAction SilentlyContinue
           Copy-Item -Force "pc-vcam-mf\build\Release\pc-vcam-mf.dll" "$stage\vcam\"
           Copy-Item -Force "installer\register-vcam.ps1" "$stage\"
           Copy-Item -Force "installer\install-virtual-mic.ps1" "$stage\"

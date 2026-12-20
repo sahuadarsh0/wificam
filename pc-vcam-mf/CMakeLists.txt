@@ -5,6 +5,10 @@ set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
+# Statically link the MSVC C++ runtime (/MT) so Windows FrameServer can load
+# pc-vcam-mf.dll on any clean Windows 11/10 PC without requiring VC++ Redistributable.
+set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+
 add_library(pc-vcam-mf SHARED
     src/dllmain.cpp
     src/media_source.cpp
