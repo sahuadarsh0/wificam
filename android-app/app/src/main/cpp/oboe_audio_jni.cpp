@@ -14,8 +14,93 @@ namespace {
 
 constexpr const char* kTag = "WifiCamOboe";
 constexpr int32_t kSampleRate = 48000;
-constexpr int32_t kChannelCount = 1;
 constexpr int32_t kFrameSamples10ms = 480;
+
+// Smooth far-field conference / speakerphone conditioning:
+//  - 80 Hz high-pass removes desk vibrations and DC offset
+//  - Adaptive AGC lifts distant/desk speech smoothly toward -18 dBFS (up to +18 dB)
+//    without amplifying dead silence (noise floor gate at -56 dBFS)
+//  - Soft-knee tanh limiter prevents clipping if someone speaks close to the phone
+class FarFieldMicProcessor {
+public:
+    void Reset() {
+        hp_prev_in_ = 0.0f;
+        hp_prev_out_ = 0.0f;
+        agc_gain_ = 2.5f; // Start with gentle speakerphone sensitivity (+8 dB)
+    }
+
+    void ProcessFrameInPlace(int16_t* pcm, int32_t count, bool far_field_agc) {
+        if (count <= 0) return;
+
+        // 1. Convert to float + 80 Hz 1-pole high-pass filter (alpha ~= 0.9896 at 48 kHz)
+        constexpr float kHpAlpha = 0.9896f;
+        double sum_sq = 0.0;
+        if (static_cast<int32_t>(scratch_.size()) < count) {
+            scratch_.resize(static_cast<size_t>(count));
+        }
+
+        for (int32_t i = 0; i < count; ++i) {
+            const float x = static_cast<float>(pcm[i]) / 32768.0f;
+            const float y = kHpAlpha * (hp_prev_out_ + x - hp_prev_in_);
+            hp_prev_in_ = x;
+            hp_prev_out_ = y;
+            scratch_[static_cast<size_t>(i)] = y;
+            sum_sq += static_cast<double>(y) * static_cast<double>(y);
+        }
+
+        if (!far_field_agc) {
+            for (int32_t i = 0; i < count; ++i) {
+                const float clamped = std::clamp(scratch_[static_cast<size_t>(i)], -1.0f, 1.0f);
+                pcm[i] = static_cast<int16_t>(std::lrintf(clamped * 32767.0f));
+            }
+            return;
+        }
+
+        // 2. Far-field speakerphone AGC (10 ms frame update)
+        const float rms = static_cast<float>(std::sqrt(sum_sq / static_cast<double>(count)));
+        constexpr float kNoiseFloor = 0.0016f;   // ~ -56 dBFS (don't pump pure silence)
+        constexpr float kTargetRms = 0.14f;      // ~ -17 dBFS (clear conference level)
+        constexpr float kMinGain = 1.0f;         //   0 dB
+        constexpr float kMaxGain = 8.0f;         // +18 dB far-field pickup
+
+        float desired_gain = agc_gain_;
+        if (rms > kNoiseFloor) {
+            desired_gain = std::clamp(kTargetRms / rms, kMinGain, kMaxGain);
+        } else {
+            // Gently relax toward moderate standby sensitivity (+8 dB) during silence
+            desired_gain = 2.5f;
+        }
+
+        // Fast gain reduction on loud transients; smooth gain lift on distant voices
+        const float coeff = (desired_gain < agc_gain_) ? 0.35f : 0.06f;
+        const float start_gain = agc_gain_;
+        agc_gain_ += (desired_gain - agc_gain_) * coeff;
+        const float gain_step = (agc_gain_ - start_gain) / static_cast<float>(count);
+
+        // 3. Apply interpolated gain + soft-knee limiter
+        float g = start_gain;
+        for (int32_t i = 0; i < count; ++i) {
+            float s = scratch_[static_cast<size_t>(i)] * g;
+            g += gain_step;
+
+            // Transparent below 0.80, smooth soft-clipping above 0.80
+            const float abs_s = std::fabs(s);
+            if (abs_s > 0.80f) {
+                const float sign = (s >= 0.0f) ? 1.0f : -1.0f;
+                const float excess = (abs_s - 0.80f) / 0.20f;
+                s = sign * (0.80f + 0.195f * std::tanh(excess));
+            }
+            s = std::clamp(s, -0.995f, 0.995f);
+            pcm[i] = static_cast<int16_t>(std::lrintf(s * 32767.0f));
+        }
+    }
+
+private:
+    float hp_prev_in_ = 0.0f;
+    float hp_prev_out_ = 0.0f;
+    float agc_gain_ = 2.5f;
+    std::vector<float> scratch_;
+};
 
 class OboeCaptureEngine final : public oboe::AudioStreamDataCallback,
                                 public oboe::AudioStreamErrorCallback {
@@ -51,36 +136,72 @@ public:
             return true;
         }
 
-        oboe::AudioStreamBuilder builder;
-        builder.setDirection(oboe::Direction::Input)
-            ->setPerformanceMode(oboe::PerformanceMode::LowLatency)
-            ->setSharingMode(oboe::SharingMode::Exclusive)
-            ->setFormat(oboe::AudioFormat::I16)
-            ->setChannelCount(kChannelCount)
-            ->setSampleRate(kSampleRate)
-            ->setInputPreset(unprocessed_preset
-                                 ? oboe::InputPreset::Unprocessed
-                                 : oboe::InputPreset::VoiceCommunication)
-            ->setDataCallback(this)
-            ->setErrorCallback(this);
+        far_field_mode_.store(!unprocessed_preset, std::memory_order_relaxed);
+        processor_.Reset();
+        accum_.clear();
 
-        oboe::Result res = builder.openStream(stream_);
-        if (res != oboe::Result::OK || !stream_) {
-            __android_log_print(
-                ANDROID_LOG_WARN,
-                kTag,
-                "Exclusive low-latency open failed (%s), retrying Shared mode",
-                oboe::convertToText(res));
-            builder.setSharingMode(oboe::SharingMode::Shared);
+        // Speakerphone / All-Mics far-field cascade:
+        // Avoid VoiceCommunication (which enables handset near-field suppression and
+        // treats anything >15 cm away as background noise!).
+        // Prefer Camcorder + Stereo (2 channels) so Android activates BOTH primary +
+        // top/rear hardware mics omnidirectionally like speakerphone / video recording.
+        struct OpenAttempt {
+            oboe::InputPreset preset;
+            int32_t channels;
+            oboe::SharingMode sharing;
+            const char* label;
+        };
+
+        const std::vector<OpenAttempt> attempts = unprocessed_preset
+            ? std::vector<OpenAttempt>{
+                  {oboe::InputPreset::Unprocessed, 2, oboe::SharingMode::Shared, "Unprocessed Stereo"},
+                  {oboe::InputPreset::Unprocessed, 1, oboe::SharingMode::Shared, "Unprocessed Mono"},
+                  {oboe::InputPreset::Generic, 1, oboe::SharingMode::Shared, "Generic Mono"},
+              }
+            : std::vector<OpenAttempt>{
+                  {oboe::InputPreset::Camcorder, 2, oboe::SharingMode::Shared, "Camcorder Stereo (All Mics)"},
+                  {oboe::InputPreset::Camcorder, 1, oboe::SharingMode::Shared, "Camcorder Mono (Far-Field)"},
+                  {oboe::InputPreset::VoiceRecognition, 2, oboe::SharingMode::Shared, "VoiceRec Stereo (All Mics)"},
+                  {oboe::InputPreset::VoiceRecognition, 1, oboe::SharingMode::Shared, "VoiceRec Mono"},
+                  {oboe::InputPreset::Generic, 2, oboe::SharingMode::Shared, "Generic Stereo (All Mics)"},
+                  {oboe::InputPreset::Generic, 1, oboe::SharingMode::Shared, "Generic Mono"},
+              };
+
+        oboe::Result res = oboe::Result::ErrorInternal;
+        for (const auto& attempt : attempts) {
+            oboe::AudioStreamBuilder builder;
+            builder.setDirection(oboe::Direction::Input)
+                ->setPerformanceMode(oboe::PerformanceMode::LowLatency)
+                ->setSharingMode(attempt.sharing)
+                ->setFormat(oboe::AudioFormat::I16)
+                ->setChannelCount(attempt.channels)
+                ->setSampleRate(kSampleRate)
+                ->setInputPreset(attempt.preset)
+                ->setDataCallback(this)
+                ->setErrorCallback(this);
+
             res = builder.openStream(stream_);
-            if (res != oboe::Result::OK || !stream_) {
+            if (res == oboe::Result::OK && stream_) {
+                active_channels_ = std::max<int32_t>(1, stream_->getChannelCount());
                 __android_log_print(
-                    ANDROID_LOG_ERROR,
+                    ANDROID_LOG_INFO,
                     kTag,
-                    "Failed to open Oboe input stream: %s",
-                    oboe::convertToText(res));
-                return false;
+                    "Opened Oboe input: %s (actual ch=%d, sr=%d)",
+                    attempt.label,
+                    active_channels_,
+                    stream_->getSampleRate());
+                break;
             }
+            stream_.reset();
+        }
+
+        if (!stream_) {
+            __android_log_print(
+                ANDROID_LOG_ERROR,
+                kTag,
+                "Failed to open any Oboe far-field input stream: %s",
+                oboe::convertToText(res));
+            return false;
         }
 
         running_.store(true, std::memory_order_release);
@@ -127,10 +248,35 @@ public:
 
         const auto* samples = static_cast<const int16_t*>(audio_data);
         const bool is_muted = muted_.load(std::memory_order_relaxed);
+        const int32_t ch = active_channels_;
 
         for (int32_t i = 0; i < num_frames; ++i) {
-            accum_.push_back(is_muted ? int16_t{0} : samples[i]);
+            int16_t mono_sample = 0;
+            if (!is_muted) {
+                if (ch == 1) {
+                    mono_sample = samples[i];
+                } else {
+                    // Combine all captured microphones (e.g. bottom + top/rear) with
+                    // +3 dB omnidirectional summation (0.7071 scaling avoids phase loss
+                    // when speech arrives closer to one mic while keeping full room pickup).
+                    int32_t sum = 0;
+                    const int32_t base = i * ch;
+                    for (int32_t c = 0; c < ch; ++c) {
+                        sum += samples[base + c];
+                    }
+                    const float mixed = (static_cast<float>(sum) / std::sqrt(static_cast<float>(ch)));
+                    mono_sample = static_cast<int16_t>(std::clamp(mixed, -32768.0f, 32767.0f));
+                }
+            }
+
+            accum_.push_back(mono_sample);
             if (static_cast<int32_t>(accum_.size()) >= kFrameSamples10ms) {
+                if (!is_muted) {
+                    processor_.ProcessFrameInPlace(
+                        accum_.data(),
+                        kFrameSamples10ms,
+                        far_field_mode_.load(std::memory_order_relaxed));
+                }
                 EmitFrame10ms(accum_.data());
                 accum_.erase(accum_.begin(), accum_.begin() + kFrameSamples10ms);
             }
@@ -195,7 +341,10 @@ private:
 
     std::mutex stream_lock_;
     std::shared_ptr<oboe::AudioStream> stream_;
+    int32_t active_channels_ = 1;
     std::vector<int16_t> accum_;
+    FarFieldMicProcessor processor_;
+    std::atomic<bool> far_field_mode_{true};
     std::atomic<bool> running_{false};
     std::atomic<bool> muted_{false};
     std::atomic<int32_t> rms_dbfs_x10_{-960};
