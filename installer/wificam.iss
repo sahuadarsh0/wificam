@@ -69,12 +69,62 @@ Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=
 Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""WifiCam Media (UDP 7891)"""; Flags: runhidden; RunOnceId: "DelFwUdp"
 
 [Code]
+function HasActiveVbCableEndpoint(SubKeyPath: String; ExpectedEndpoint: String): Boolean;
+var
+  SubKeys: TArrayOfString;
+  I: Integer;
+  DeviceKey: String;
+  PropsKey: String;
+  State: Cardinal;
+  Desc: String;
+  Adapter: String;
+  DescLower: String;
+  AdapterLower: String;
+begin
+  Result := False;
+  if not RegGetSubkeyNames(HKLM64, SubKeyPath, SubKeys) then
+    Exit;
+
+  for I := 0 to GetArrayLength(SubKeys) - 1 do
+  begin
+    DeviceKey := SubKeyPath + '\' + SubKeys[I];
+    // DEVICE_STATE_ACTIVE = 1 (matches WASAPI EnumAudioEndpoints filter in wasapi_sink.rs)
+    if not RegQueryDWordValue(HKLM64, DeviceKey, 'DeviceState', State) then
+      Continue;
+    if State <> 1 then
+      Continue;
+
+    PropsKey := DeviceKey + '\Properties';
+    Desc := '';
+    Adapter := '';
+    RegQueryStringValue(HKLM64, PropsKey, '{a45c254e-df1c-4efd-8020-67d146a850e0},2', Desc);
+    RegQueryStringValue(HKLM64, PropsKey, '{b3f8fa53-0004-438e-9003-51a46e139bfc},6', Adapter);
+
+    DescLower := Lowercase(Desc);
+    AdapterLower := Lowercase(Adapter);
+
+    // Ignore VB-Cable's secondary 16-channel endpoint
+    if (Pos('16ch', DescLower) > 0) or (Pos('16 ch', DescLower) > 0) then
+      Continue;
+
+    if ((Pos('vb-audio', AdapterLower) > 0) or
+        (Pos('vbcable', AdapterLower) > 0) or
+        (Pos('virtual audio cable', AdapterLower) > 0)) and
+       (Pos(ExpectedEndpoint, DescLower) > 0) then
+    begin
+      Result := True;
+      Exit;
+    end;
+  end;
+end;
+
 function IsVbCableInstalled(): Boolean;
 begin
+  // Require active MMDevices render + capture endpoints instead of trusting
+  // Services\VBAudioVACMME alone (stale/orphaned keys cause false positives).
   Result :=
-    RegKeyExists(HKLM64, 'SYSTEM\CurrentControlSet\Services\VBAudioVACMME') or
-    RegKeyExists(HKLM64, 'SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\VB:VBCABLE {87459874-1236-4469}') or
-    RegKeyExists(HKLM32, 'SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\VB:VBCABLE {87459874-1236-4469}');
+    HasActiveVbCableEndpoint('SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Render', 'cable input') and
+    HasActiveVbCableEndpoint('SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Capture', 'cable output');
 end;
 
 function NeedsVcamRegistration(): Boolean;

@@ -3,7 +3,8 @@
     Downloads and launches the official Microsoft-signed VB-Audio Virtual Cable
     installer so Windows exposes a real virtual microphone ("CABLE Output") for
     WifiCam Studio to feed into Google Meet, Teams, Zoom, Discord, and OBS.
-    Automatically skips download & install if VB-Audio Virtual Cable is already installed.
+    Automatically skips download & install only if active VB-Audio Virtual Cable
+    endpoints ("CABLE Input" render and "CABLE Output" capture) exist in Windows.
 #>
 param(
     [switch]$Force
@@ -11,25 +12,92 @@ param(
 
 $ErrorActionPreference = "Stop"
 
-function Test-VbCableInstalled {
-    if (Test-Path "HKLM:\SYSTEM\CurrentControlSet\Services\VBAudioVACMME") {
-        return $true
-    }
-    $uninstallPaths = @(
-        "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*",
-        "HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*"
+# Windows Core Audio DeviceState flags (MMDevice API)
+$DEVICE_STATE_ACTIVE   = 1
+$DEVICE_STATE_DISABLED = 2
+
+# Property keys used by Windows MMDevices for endpoint description & adapter name
+$PKEY_DEVICE_DESC    = "{a45c254e-df1c-4efd-8020-67d146a850e0},2"
+$PKEY_ADAPTER_NAME   = "{b3f8fa53-0004-438e-9003-51a46e139bfc},6"
+
+function Get-VbCableEndpointStatus {
+    param(
+        [Parameter(Mandatory = $true)][ValidateSet("Render", "Capture")][string]$Direction,
+        [Parameter(Mandatory = $true)][string]$ExpectedEndpoint
     )
-    $found = Get-ItemProperty $uninstallPaths -ErrorAction SilentlyContinue |
-        Where-Object { $_.DisplayName -match "VB-Audio|VBCABLE|Virtual Audio Cable" }
-    if ($found) {
-        return $true
+
+    $root = "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\$Direction"
+    $result = [pscustomobject]@{
+        HasActive   = $false
+        HasDisabled = $false
     }
-    return $false
+
+    if (-not (Test-Path $root)) {
+        return $result
+    }
+
+    foreach ($key in (Get-ChildItem -Path $root -ErrorAction SilentlyContinue)) {
+        $propsPath = Join-Path $key.PSPath "Properties"
+        if (-not (Test-Path $propsPath)) {
+            continue
+        }
+
+        $props = Get-ItemProperty -Path $propsPath -ErrorAction SilentlyContinue
+        if (-not $props) {
+            continue
+        }
+
+        $desc = [string]$props.$PKEY_DEVICE_DESC
+        $adapter = [string]$props.$PKEY_ADAPTER_NAME
+        if (-not $desc -and -not $adapter) {
+            continue
+        }
+
+        # Ignore VB-Cable's secondary 16-channel endpoint (matches wasapi_sink.rs).
+        if ($desc -match "16\s*ch") {
+            continue
+        }
+
+        $isVbCableAdapter = $adapter -match "VB-Audio|VBCABLE|Virtual Audio Cable"
+        $isExpectedEndpoint = $desc -match [regex]::Escape($ExpectedEndpoint)
+        if (-not ($isVbCableAdapter -and $isExpectedEndpoint)) {
+            continue
+        }
+
+        $state = (Get-ItemProperty -Path $key.PSPath -Name "DeviceState" -ErrorAction SilentlyContinue).DeviceState
+        if ($state -eq $DEVICE_STATE_ACTIVE) {
+            $result.HasActive = $true
+        }
+        elseif ($state -eq $DEVICE_STATE_DISABLED) {
+            $result.HasDisabled = $true
+        }
+    }
+
+    return $result
 }
 
-if (-not $Force -and (Test-VbCableInstalled)) {
-    Write-Host "VB-Audio Virtual Cable is already installed - skipping download." -ForegroundColor Green
-    exit 0
+function Test-VbCableInstalled {
+    $render = Get-VbCableEndpointStatus -Direction "Render" -ExpectedEndpoint "CABLE Input"
+    $capture = Get-VbCableEndpointStatus -Direction "Capture" -ExpectedEndpoint "CABLE Output"
+    return ($render.HasActive -and $capture.HasActive)
+}
+
+if (-not $Force) {
+    $renderStatus = Get-VbCableEndpointStatus -Direction "Render" -ExpectedEndpoint "CABLE Input"
+    $captureStatus = Get-VbCableEndpointStatus -Direction "Capture" -ExpectedEndpoint "CABLE Output"
+
+    if ($renderStatus.HasActive -and $captureStatus.HasActive) {
+        Write-Host "VB-Audio Virtual Cable is already installed and active - skipping download." -ForegroundColor Green
+        exit 0
+    }
+
+    if ($renderStatus.HasDisabled -or $captureStatus.HasDisabled) {
+        Write-Host "VB-Audio Virtual Cable endpoint exists but is DISABLED in Windows Sound Settings." -ForegroundColor Yellow
+        Write-Host "Enable 'CABLE Input' (Playback) and 'CABLE Output' (Recording) in mmsys.cpl, or continue setup to repair the driver." -ForegroundColor Yellow
+    }
+    elseif (Test-Path "HKLM:\SYSTEM\CurrentControlSet\Services\VBAudioVACMME") {
+        Write-Host "Detected stale VBAudioVACMME service key with no active VB-Cable audio endpoints - proceeding with clean driver setup." -ForegroundColor Cyan
+    }
 }
 
 $Url = "https://download.vb-audio.com/Download_CABLE/VBCABLE_Driver_Pack45.zip"
